@@ -54,12 +54,35 @@ class Service:
         return {"year": p.year, "started": True, "status": s["status"], "running": self.running(year),
                 "stage": {"id": stage["id"], "title": stage["title"], "gate": stage["gate"]} if stage else None,
                 "stages": rows, "questions": s["questions"], "inputs": s["inputs"],
+                "partials": [{"id": x["id"], "date": x["date"], "request": x["request"], "by": x["by"], "status": x["status"],
+                              "who": [t["label"].rsplit(" (", 1)[0] for g in x["stage"]["work"] for t in g],
+                              "verify": [v["label"] for v in x["stage"]["verify"][0]],
+                              "rework": s["stages"].get(x["id"], {}).get("rework", 0),
+                              "issues": s["stages"].get(x["id"], {}).get("blocked") or s["stages"].get(x["id"], {}).get("left") or []}
+                             for x in s.get("partials", [])],
+                "warnings": [{"file": w["file"], "reason": w["line"][4:]} for w in s.get("warnings", [])],
                 "error": self.errors.get(p.year), "log": self.logs.get(p.year, [])[-40:]}
 
     def start(self, year, inputs):
         self._idle(year)
         self._pipeline(year).start({str(k)[:40]: str(v)[:500] for k, v in (inputs or {}).items()})
         return self.status(year)
+
+    def _launch(self, p, mark, job):
+        """뒤에서 일을 돌린다. 도는 동안 `_진행중` 표시를 남겨, 서버가 꺼졌다 켜지면 이어서 하게 한다."""
+        self.errors.pop(p.year, None)
+        marker = "../대사투/%d/_진행중" % p.year
+        self.ws.write_file(marker, mark)    # "1" = 전체 진행, "R" = 부분 요청만
+
+        def work():
+            try:
+                p.run_partials()            # 접수된 부분 요청이 있으면 먼저 끝낸다
+                job()
+            except Exception as e:          # 끝난 일은 저장돼 있다. 다시 진행하면 이어서 한다
+                self.errors[p.year] = str(e)
+            self.ws.write_file(marker, "0")   # 게이트 · 막힘 · 끝 · 오류로 멈췄다. 저절로 이어 하지 않는다
+        t = self.threads[p.year] = threading.Thread(target=work, daemon=True)
+        t.start()
 
     def advance(self, year):
         """뒤에서 진행을 시작한다. 게이트 · 막힘 · 끝에서 멈춘다."""
@@ -72,30 +95,52 @@ class Service:
                 raise NotAllowed({"waiting_approval": "게이트 승인을 기다리고 있습니다.",
                                   "blocked": "재작업 상한을 넘어 멈췄습니다. 담당자 결정이 필요합니다.",
                                   "done": "모든 단계가 끝났습니다."}[p.state["status"]])
-            self.errors.pop(p.year, None)
-            marker = "../대사투/%d/_진행중" % p.year
-            self.ws.write_file(marker, "1")     # 서버가 꺼졌다 켜지면 이 표시를 보고 이어서 한다
-
-            def work():
-                try:
-                    p.advance()
-                except Exception as e:      # 끝난 일은 저장돼 있다. 다시 진행하면 이어서 한다
-                    self.errors[p.year] = str(e)
-                self.ws.write_file(marker, "0")   # 게이트 · 막힘 · 끝 · 오류로 멈췄다. 저절로 이어 하지 않는다
-            t = self.threads[p.year] = threading.Thread(target=work, daemon=True)
-            t.start()
+            self._launch(p, "1", p.advance)
         return self.status(year)
+
+    def partial(self, year, request, by):
+        """채팅으로 들어온 부분 요청. 배정 담당(router)이 고른 것을 코드가 검사한 뒤에만 실행한다.
+        돌려주는 것: {"kind": "work"|"decision"|"ask", …} — 채팅 답을 만들 재료."""
+        request = str(request).strip()
+        route = self.json_task("router", "개최 연도(담당자 조건표 기준): %s\n담당자 요청:\n%s" % (year, request))
+        kind = route.get("kind")
+        if kind == "ask":
+            return {"kind": "ask", "question": str(route.get("question", ""))[:500]}
+        if kind not in ("work", "decision"):
+            raise NotAllowed("배정 결과를 이해하지 못했습니다.")
+        with self.lock:
+            self._idle(route.get("year", year))
+            p = self._pipeline(route.get("year", year), with_model=True)
+            if not p.state:
+                raise NotAllowed("%d년 순환형 기획이 아직 시작되지 않았습니다. 순환형 기획 화면에서 먼저 시작해 주세요." % p.year)
+            if kind == "decision":
+                number, files = p.decide(route.get("item", ""), route.get("content", ""), by,
+                                         "채팅 요청: " + request[:200], route.get("affects") or [])
+                return {"kind": "decision", "year": p.year, "number": number, "item": str(route.get("item", "")),
+                        "content": str(route.get("content", "")), "warned": files}
+            pid = p.add_partial(request, by, route.get("summary"), route.get("steps"), route.get("verify"))
+            entry = p.state["partials"][-1]
+            self._launch(p, "R", lambda: None)
+        return {"kind": "work", "year": p.year, "id": pid, "summary": entry["summary"],
+                "who": [t["label"].rsplit(" (", 1)[0] for g in entry["stage"]["work"] for t in g],
+                "verify": [v["label"] for v in entry["stage"]["verify"][0]]}
 
     def resume_interrupted(self):
         """서버가 진행 도중 꺼졌던 연도를 찾아 이어서 진행한다. 이어 한 연도 목록을 돌려준다."""
         resumed = []
         listing = self.ws.find_files("../대사투/*/_진행중")
         for path in ([] if listing.startswith("맞는 파일이 없습니다") else listing.split("\n")):
-            if not path.endswith("_진행중") or self.ws.read_file_full(path).strip() != "1":
+            mark = self.ws.read_file_full(path).strip() if path.endswith("_진행중") else ""
+            if mark not in ("1", "R"):
                 continue
             year = int(path.split("/")[-2])
             try:
-                self.advance(year)
+                if mark == "1":
+                    self.advance(year)
+                else:                           # 부분 요청만 돌던 중이었다
+                    with self.lock:
+                        self._idle(year)
+                        self._launch(self._pipeline(year, with_model=True), "R", lambda: None)
                 resumed.append(year)
             except NotAllowed:                  # 이미 게이트 · 끝 상태면 표시만 지운다
                 self.ws.write_file(path, "0")

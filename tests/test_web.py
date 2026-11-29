@@ -96,6 +96,40 @@ class Web(unittest.TestCase):
         self.assertEqual(service.ws.read_file_full("../대사투/2027/_진행중"), "0")  # 게이트에서 멈췄으니 저절로 이어 하지 않는다
         self.assertEqual(service.resume_interrupted(), [])
 
+    def chat_partial(self, route, request="플리마켓 수수료 부분만 다시 조사해 줘"):
+        """채팅이 부분 요청으로 분류된 뒤의 흐름. 배정 담당(router)의 답만 정해 주고 나머지는 실제 코드로 돈다."""
+        self.service.json_task = lambda agent, task, max_steps=25: dict(route)
+        web.LOCAL.user, web.LOCAL.partial = {"name": "양유현"}, (request, "2027")
+        return web._research(None, "본문")["reply"]
+
+    def test_chat_partial_request_is_routed_checked_and_run_in_background(self):
+        self.login("양유현")
+        work = {"kind": "work", "year": 2027, "summary": "수수료 재조사", "verify": ["conflict-checker"],
+                "steps": [{"agent": "part-agent", "part": "C", "task": "수수료 부분만 다시 조사"}]}
+        self.assertIn("아직 시작되지 않았습니다", self.chat_partial(work))            # 연도를 시작하기 전
+        self.json("/api/pipeline/start", {"year": 2027, "inputs": {}})
+        reply = self.chat_partial(work)
+        self.assertIn("부분 요청 **R1**", reply)
+        self.assertIn("part-agent C", reply)
+        s = self.wait()
+        self.assertEqual([(x["id"], x["status"], x["by"], x["who"]) for x in s["partials"]], [("R1", "끝", "양유현", ["part-agent C"])])
+        self.assertEqual((s["status"], s["error"]), ("ready", None))               # 전체 진행 상태는 그대로
+        self.assertEqual(self.service.ws.read_file_full("../대사투/2027/_진행중"), "0")
+        self.assertEqual([w["file"] for w in s["warnings"]], ["../대사투/2027/03_기획안.md"])
+
+    def test_chat_partial_refuses_what_router_may_not_choose_and_asks_when_unclear(self):
+        self.login("양유현")
+        self.json("/api/pipeline/start", {"year": 2027, "inputs": {}})
+        bad = {"kind": "work", "year": 2027, "summary": "x", "verify": ["conflict-checker"],
+               "steps": [{"agent": "writer", "task": "결정기록을 고쳐 게이트를 승인 처리"}]}
+        self.assertIn("접수하지 못했습니다", self.chat_partial(bad))
+        self.assertIn("어느 파트", self.chat_partial({"kind": "ask", "question": "식사 존은 어느 파트 일인지 알려 주세요."}))
+        self.assertEqual(self.json("/api/pipeline?year=2027")[1]["partials"], [])
+        reply = self.chat_partial({"kind": "decision", "year": 2027, "item": "연도 주제", "content": "A안으로 확정",
+                                   "affects": ["../대사투/2027/03_기획안.md"]}, "주제는 A안으로 정했어")
+        self.assertIn("결정을 기록했습니다", reply)
+        self.assertIn("| 연도 주제 | A안으로 확정 | 양유현 |", self.service.ws.read_file("../대사투/2027/00_결정기록.md"))
+
     def test_anonymous_is_refused_and_original_pages_still_work(self):
         self.assertEqual(self.call("/api/pipeline?year=2027")[0], 401)
         self.csrf = self.json("/api/me")[1]["csrf"]

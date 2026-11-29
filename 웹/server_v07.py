@@ -27,6 +27,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -244,6 +245,7 @@ class Handler(base.Handler):
         raise base.Error("요청한 기능을 찾지 못했습니다.", 404)
 
     def post(self, p, b, u):
+        LOCAL.user, LOCAL.partial = u or {}, None
         if not (p.startswith("/api/pipeline/") or p in ("/api/ask", "/api/model-mode")):
             return super().post(p, b, u)
         base.STORE.require_access(u)
@@ -305,19 +307,48 @@ class _Planner:
         return SERVICE.json_task("form-writer", task)
 
 
+LOCAL = threading.local()       # 요청 하나를 처리하는 동안: 로그인한 사람, 부분 요청 여부
+
+
 def _brief(orch, w, question, file_context):
     task = ("기존 조건: " + json.dumps(w["conditions"], ensure_ascii=False) +
             "\n이전 대화: " + json.dumps(w["messages"][-12:], ensure_ascii=False)[:20000] +
             "\n첨부 참고: " + file_context[:60000] + "\n최신 요청: " + question)
     data = SERVICE.json_task("chat-brief", task)
-    if data.get("intent") not in ("plan", "question") or not isinstance(data.get("conditions"), dict):
+    if data.get("intent") not in ("plan", "question", "partial") or not isinstance(data.get("conditions"), dict):
         raise ValueError("invalid brief")
+    # 부분 요청은 데모 흐름에서는 '질문'처럼 다루고(양식을 다시 채우지 않는다), 답을 만드는 자리에서 배정한다
+    LOCAL.partial = (question, w["conditions"].get("year")) if data["intent"] == "partial" else None
+    if LOCAL.partial:
+        return {"intent": "question", "conditions": {}}
     return {"intent": data["intent"], "conditions": {k: v[:200] for k, v in data["conditions"].items()
                                                      if k in guided.KEYS and isinstance(v, str) and v.strip()}}
 
 
 def _research(orch, content, has_files=False):
-    return SERVICE.chat(content, "planner")
+    partial, LOCAL.partial = getattr(LOCAL, "partial", None), None
+    if not partial:
+        return SERVICE.chat(content, "planner")
+    request, year = partial
+    try:
+        r = SERVICE.partial(year, request, getattr(LOCAL, "user", {}).get("name", ""))
+    except NotAllowed as e:
+        return {"reply": "부분 요청을 접수하지 못했습니다: %s" % e, "steps": []}
+    if r["kind"] == "ask":
+        return {"reply": "어느 파트 일인지 정하지 못해 맡기지 않았습니다.\n\n" + r["question"], "steps": []}
+    if r["kind"] == "decision":
+        reply = ("결정을 기록했습니다: **%s** %s — %s (결정자: 로그인한 이름, %d년 00_결정기록)\n\n" % (
+                     r["number"], r["item"], r["content"], r["year"]) +
+                 ("다시 봐야 할 파일 맨 위에 ⚠ 갱신 경고를 달았습니다:\n" + "\n".join("- " + f.split("/", 3)[-1] for f in r["warned"])
+                  if r["warned"] else "⚠ 를 단 파일은 없습니다.") +
+                 "\n\n본문은 고치지 않았습니다. 고치려면 해당 부분을 다시 해 달라고 요청해 주세요.")
+        return {"reply": reply, "steps": [{"agent": "router", "instruction": "결정 기록", "searches": [r["number"]]}]}
+    reply = ("부분 요청 **%s** 을 접수해 실행을 시작했습니다 (%d년).\n\n- 요청: %s\n- 맡긴 에이전트: %s\n- 검증: %s\n\n"
+             "작업 → 검증 → 필요하면 재작업(최대 2회) 순서로 뒤에서 진행합니다. 몇 분 걸립니다. "
+             "진행과 결과는 순환형 기획 화면(%s)의 「부분 요청」에서 볼 수 있고, 끝난 뒤 이 채팅에서 \"%s 결과 알려줘\"라고 물어도 됩니다. "
+             "이 결과로 다시 봐야 할 파일에는 ⚠ 갱신 경고가 붙습니다." % (
+                 r["id"], r["year"], r["summary"], " → ".join(r["who"]), ", ".join(r["verify"]), PAGE, r["id"]))
+    return {"reply": reply, "steps": [{"agent": "router", "instruction": "배정", "searches": r["who"] + r["verify"]}]}
 
 
 def connect_chat():

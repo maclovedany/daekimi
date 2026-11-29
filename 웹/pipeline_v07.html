@@ -66,6 +66,13 @@ pre{background:#faf9f6;border:1px solid var(--line);border-radius:8px;padding:12
     <div class="tablewrap"><table><thead><tr><th>단계</th><th>상태</th><th>재작업</th><th>남은 지적 (상/중/하)</th><th>승인</th></tr></thead><tbody id="stages"></tbody></table></div>
   </section>
 
+  <section class="card" id="partcard" hidden>
+    <h2>부분 요청</h2>
+    <p class="note" style="margin:0 0 10px">「03. 축제 기획 AI」 채팅에서 "플리마켓 수수료 부분만 다시 조사해 줘"처럼 요청하면 여기에 올라옵니다.</p>
+    <div class="tablewrap"><table><thead><tr><th>번호</th><th>요청</th><th>맡긴 에이전트 → 검증</th><th>상태</th><th>재작업</th><th>요청한 사람</th></tr></thead><tbody id="partials"></tbody></table></div>
+  </section>
+  <section class="card" id="warncard" hidden><h2>⚠ 갱신이 필요한 파일</h2><ul id="warnings"></ul></section>
+
   <section class="card" id="issuecard" hidden><h2>남은 지적</h2><ul id="issues"></ul></section>
   <section class="card" id="qcard" hidden><h2>담당자에게 물을 것</h2><ul id="questions"></ul></section>
   <section class="card" id="logcard" hidden><h2>진행 기록</h2><pre id="log" style="max-height:220px;margin:0"></pre></section>
@@ -101,7 +108,7 @@ function show(s) {
   clearTimeout(timer);
   $("startbox").hidden = s.started;
   for (const id of ["actions", "stagecard"]) $(id).hidden = !s.started;
-  if (!s.started) { $("state").textContent = ""; for (const id of ["issuecard", "qcard", "logcard", "filecard"]) $(id).hidden = true; return; }
+  if (!s.started) { $("state").textContent = ""; for (const id of ["partcard", "warncard", "issuecard", "qcard", "logcard", "filecard"]) $(id).hidden = true; return; }
   const [label, cls] = s.running ? ["진행 중…", ""] : STATE[s.status];
   $("state").textContent = label; $("state").className = "state " + cls;
   $("advance").disabled = s.running || s.status !== "ready";
@@ -123,6 +130,19 @@ function show(s) {
       issues.append(li);
     }
   }
+  $("partials").replaceChildren(...(s.partials || []).map(x => {
+    const tr = el("tr");
+    tr.append(el("td", x.id, "num"), el("td", x.request), el("td", x.who.join(" → ") + " → " + x.verify.join(", ")),
+      el("td", x.status), el("td", String(x.rework), "num"), el("td", x.by));
+    for (const i of x.issues) {
+      const li = el("li"); li.append(el("span", "[" + x.id + " · " + i.severity + "] ", "sev-" + i.severity), (i.file ? i.file + " — " : "") + i.problem + (i.by ? " (" + i.by + ")" : ""));
+      issues.append(li);
+    }
+    return tr;
+  }));
+  $("partcard").hidden = !(s.partials || []).length;
+  $("warnings").replaceChildren(...(s.warnings || []).map(w => el("li", w.file.split("/").slice(3).join("/") + " — " + w.reason)));
+  $("warncard").hidden = !(s.warnings || []).length;
   $("issuecard").hidden = !issues.children.length;
   $("questions").replaceChildren(...s.questions.map(q => el("li", "[" + q.stage + " · " + q.agent + "] " + q.question)));
   $("qcard").hidden = !s.questions.length;

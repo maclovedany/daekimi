@@ -232,5 +232,80 @@ class Parsing(unittest.TestCase):
         self.assertIsNone(parse_review("문제 없어 보입니다.")["verdict"])
 
 
+class Partial(Base):
+    """부분 요청 (`지침/라우팅표.md`). 누구를 부를지는 밖에서 정해 오고, 상태 기계는 허용 여부 · 검증 · 재작업 · ⚠ 를 맡는다."""
+    STEP = [{"agent": "part-agent", "part": "c", "task": "수수료 부분만 다시 조사"}]
+
+    def test_runs_agent_then_verifier_and_keeps_main_flow_where_it_was(self):
+        self.assertEqual(self.p.advance(), "waiting_approval")           # 전체 진행은 게이트 S1 에서 대기 중
+        self.model.calls.clear()
+        pid = self.p.add_partial("플리마켓 수수료 부분만 다시 조사해 줘", "양유현", "수수료 재조사", self.STEP, ["conflict-checker"])
+        self.p.run_partials()
+        self.assertEqual(pid, "R1")
+        self.assertEqual(len(self.model.calls), 2)                        # 작업 1 + 검증 1
+        self.assertIn("파트 C. 부분 요청: 수수료 부분만 다시 조사", self.model.calls[0])
+        self.assertIn("단계: R1 단계 검증.", self.model.calls[1])
+        self.assertEqual(self.p.state["partials"][0]["status"], "끝")
+        self.assertEqual((self.p.state["status"], self.p.current()["id"]), ("waiting_approval", "S1"))
+        shown = self.ws.read_file("../대사투/2027/00_진행상태.md")
+        self.assertIn("| R1 |", shown)
+        self.assertIn("part-agent C → conflict-checker", shown)
+
+    def test_changed_part_puts_warning_on_integrated_plan_and_clears_when_rewritten(self):
+        pid = self.p.add_partial("수수료 다시", "양유현", "수수료 재조사", self.STEP, ["conflict-checker"])
+        self.p.run_partials()
+        plan = "../대사투/2027/03_기획안.md"
+        self.assertTrue(self.ws.read_file_full(plan).startswith("> ⚠ "))
+        self.assertIn("부분 요청 %s(수수료 재조사) 이후 갱신 필요" % pid, self.ws.read_file_full(plan))
+        self.assertEqual([w["file"] for w in self.p.state["warnings"]], [plan])
+        self.assertIn("03_기획안.md — ", self.ws.read_file("../대사투/2027/00_진행상태.md"))
+        self.ws.write_file(plan, "# 다시 쓴 기획안\n")                    # 그 파일을 다시 쓰면 경고가 풀린다
+        self.p.save()
+        self.assertEqual(self.p.state["warnings"], [])
+
+    def test_failed_review_reworks_only_the_partial_agent_and_never_blocks_main_flow(self):
+        self.model.reviews["R1"] = [fail("상", "part-agent C")] * 3      # 끝까지 불통과
+        self.p.add_partial("수수료 다시", "양유현", "수수료", self.STEP, ["conflict-checker"])
+        self.p.run_partials()
+        work = [c for c in self.model.calls if "단계 검증." not in c.split("\n")[0]]
+        self.assertEqual(len(work), 3)                                    # 처음 1 + 재작업 2 (상한)
+        self.assertTrue(all("파트 C. 부분 요청" in c for c in work))
+        self.assertEqual(self.p.state["partials"][0]["status"], "남은 지적 있음")
+        self.assertEqual(self.p.state["status"], "ready")                 # 전체 진행은 막히지 않는다
+        self.assertEqual(self.p.advance(), "waiting_approval")
+
+    def test_refuses_agents_outside_the_routing_table(self):
+        for steps, verify in (([{"agent": "writer", "task": "기획안 다시"}], ["reviewer"]),
+                              ([{"agent": "part-agent", "part": "Z", "task": "x"}], ["reviewer"]),
+                              (self.STEP, ["writer"]), (self.STEP, []), ([], ["reviewer"])):
+            with self.assertRaises(NotAllowed):
+                self.p.add_partial("요청", "양유현", "요약", steps, verify)
+        with self.assertRaises(NotAllowed):
+            self.p.add_partial("요청", "", "요약", self.STEP, ["reviewer"])
+        self.assertEqual(self.p.state.get("partials", []), [])
+
+    def test_interrupted_partial_continues_without_redoing_finished_work(self):
+        self.model.broken.add("단계: R1 단계 검증.")
+        self.p.add_partial("수수료 다시", "양유현", "수수료", self.STEP, ["conflict-checker"])
+        with self.assertRaises(RuntimeError):
+            self.p.run_partials()
+        self.model.calls.clear()
+        self.p = self.new()                                               # 다시 켜짐
+        self.p.run_partials()
+        self.assertEqual(len(self.model.calls), 1)                        # 검증만 다시
+        self.assertEqual(self.p.state["partials"][0]["status"], "끝")
+
+    def test_decision_is_recorded_under_the_person_and_warns_named_files(self):
+        plan = "../대사투/2027/03_기획안.md"
+        number, files = self.p.decide("연도 주제", "A안으로 확정", "양유현", "채팅 요청", [plan, "../대사투/2027/없는파일.md"])
+        self.assertEqual(files, [plan])
+        record = self.ws.read_file("../대사투/2027/00_결정기록.md")
+        self.assertIn("| %s |" % number, record)
+        self.assertIn("| 연도 주제 | A안으로 확정 | 양유현 |", record)
+        self.assertIn("결정 %s(연도 주제) 이후 갱신 필요" % number, self.ws.read_file_full(plan))
+        with self.assertRaises(NotAllowed):
+            self.p.decide("주제", "B안", "", "", [])
+
+
 if __name__ == "__main__":
     unittest.main()

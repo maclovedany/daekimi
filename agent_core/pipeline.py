@@ -14,6 +14,11 @@ from .stages import STAGES
 
 MAX_REWORK = 2
 PARALLEL = 4
+# 부분 요청에서 부를 수 있는 것 (`지침/라우팅표.md`)
+PARTIAL_AGENTS = ("part-agent", "flow-designer", "researcher")
+PARTS = "ABCDEFGHIJKY"
+VERIFIERS = ("evidence-auditor", "conflict-checker", "duplicate-finder", "format-checker", "ethics-reviewer", "reviewer")
+WARN = "> ⚠ "
 RESULT_FILE = re.compile(r"\.\./대사투/[^\s`'\"()<>|]+?\.md")
 VERDICT = re.compile(r"판정\s*[:：]\s*\**\s*(불통과|통과)")
 
@@ -28,8 +33,10 @@ def parse_return(reply):
         m = re.search(r"-\s*%s\s*[:：]\s*(.*)" % name, reply)
         return m.group(1).strip() if m else ""
     question = field("질문")
+    affects = field("영향 파트")
     return {"status": field("상태") or "형식 없음",
             "files": sorted(set(RESULT_FILE.findall(reply))),
+            "affects": "" if affects in ("없음", "없음.") else affects,
             "question": "" if question in ("", "없음", "없음.") else question}
 
 
@@ -89,6 +96,9 @@ class Pipeline:
             "left": [], "blocked": [], "approval": None, "override": None})
 
     def save(self):
+        # 파일에서 경고 줄이 지워졌으면(그 파일을 다시 썼으면) 목록에서도 뺀다
+        self.state["warnings"] = [w for w in self.state.get("warnings", [])
+                                  if self.ws.exists(w["file"]) and w["line"] in self.ws.read_file_full(w["file"])]
         self.ws.write_file(self.state_path, json.dumps(self.state, ensure_ascii=False, indent=1))
         self.ws.write_file(self.dir + "/00_진행상태.md", self.render())
 
@@ -147,6 +157,8 @@ class Pipeline:
                 st["done"].append(t["label"])
             if r["question"]:
                 self.state["questions"].append({"stage": stage["id"], "agent": t["label"], "question": r["question"]})
+            if r["affects"]:
+                st.setdefault("affects", []).append(r["affects"])
         self.save()
         if errors:
             raise RuntimeError("단계 %s 에서 실패한 일: %s" % (stage["id"], " / ".join(errors)))
@@ -199,9 +211,13 @@ class Pipeline:
         by_label, known_labels = {}, self.state["tasks"]
         for i in issues:
             fixer = re.sub(r"[`*]", "", i.get("fixer", "")).replace("오케스트레이터", "writer")
-            targets = [l for l in known_labels if l in fixer]
+            own = [t["label"] for g in stage["work"] for t in g]
+            if stage.get("partial"):    # 부분 요청: 그 요청에서 일한 에이전트만 다시 부른다 (이름 뒤 " (R1)" 은 떼고 견준다)
+                targets = [l for l in own if l.rsplit(" (", 1)[0] in fixer]
+            else:
+                targets = [l for l in known_labels if l in fixer]
             if not targets:     # 누가 고칠지 모르면 이 단계에서 일한 에이전트 모두
-                targets = [t["label"] for g in stage["work"] for t in g]
+                targets = own
             for target in targets:
                 by_label.setdefault(target, []).append(i)
         if not by_label:
@@ -280,6 +296,84 @@ class Pipeline:
         self.save()
         return self.state["status"]
 
+    # ---- 부분 요청 (`지침/라우팅표.md`) ----
+
+    def add_partial(self, request, by, summary, steps, verify):
+        """부분 요청을 접수한다. 누구를 부를지는 밖(배정 담당)에서 정해 오고, 여기서는 허용되는 것인지만 본다."""
+        if not by or not by.strip():
+            raise NotAllowed("요청한 사람을 알 수 없습니다.")
+        if not isinstance(steps, list) or not 1 <= len(steps) <= 3:
+            raise NotAllowed("부를 에이전트는 1~3개여야 합니다.")
+        if not isinstance(verify, list) or not 1 <= len(verify) <= 2 or any(v not in VERIFIERS for v in verify):
+            raise NotAllowed("검증 에이전트가 올바르지 않습니다: %s" % verify)
+        pid = "R%d" % (len(self.state.setdefault("partials", [])) + 1)
+        work = []
+        for step in steps:
+            agent, part = str(step.get("agent", "")), str(step.get("part") or "").upper()
+            todo = str(step.get("task", "")).strip()[:1000]
+            if agent not in PARTIAL_AGENTS or not todo or (agent == "part-agent" and (len(part) != 1 or part not in PARTS)):
+                raise NotAllowed("부를 수 없는 에이전트이거나 할 일이 비었습니다: %s %s" % (agent, part))
+            name = "part-agent %s" % part if agent == "part-agent" else agent
+            work.append([{"agent": agent, "label": "%s (%s)" % (name, pid), "task": (
+                ("파트 %s. " % part if agent == "part-agent" else "") + "부분 요청: " + todo +
+                " 이미 있는 결과 파일이 있으면 그 파일을 고쳐 쓰고, 요청과 무관한 부분은 그대로 둔다.")}])
+        summary = str(summary or request).replace("\n", " ").replace("|", "/")[:80]
+        stage = {"id": pid, "title": "부분 요청 %s: %s" % (pid, summary), "gate": None, "partial": True,
+                 "work": work, "verify": [[{"agent": v, "label": v, "task": ""} for v in verify]]}
+        self.state["partials"].append({"id": pid, "request": str(request)[:500], "by": by.strip(), "summary": summary,
+                                       "date": datetime.date.today().isoformat(), "status": "진행", "stage": stage})
+        self.save()
+        return pid
+
+    def run_partials(self):
+        """접수된 부분 요청을 실행한다: 작업 → 단계 검증 → 재작업(최대 2회) → 영향받는 파일에 ⚠."""
+        for p in self.state.get("partials", []):
+            if p["status"] != "진행":
+                continue
+            before = self.state["status"]
+            self.log("== %s ==" % p["stage"]["title"])
+            self._run_stage(p["stage"])
+            st = self._st(p["id"])
+            self.state["status"] = before          # 부분 요청이 막혀도 전체 진행을 막지 않는다
+            p["status"] = "남은 지적 있음" if st["status"] == "막힘" else "끝"
+            if st["status"] != "막힘":
+                st["status"] = "통과"
+            changed = [f for f in st["files"] if "/검토/" not in f]
+            self.warn(self._affected(changed, " ".join(st.get("affects", []))),
+                      "부분 요청 %s(%s) 이후 갱신 필요 — 바뀐 파일: %s" % (
+                          p["id"], p["summary"], ", ".join(f.split("/", 3)[-1] for f in changed) or "없음"))
+            self.save()
+
+    def _outputs(self):
+        listing = self.ws.find_files(self.dir + "/**/*.md")
+        return [f for f in listing.split("\n") if f.endswith(".md") and "/검토/" not in f and "/실행기록/" not in f
+                and not f.rsplit("/", 1)[-1].startswith("00_")]
+
+    def _affected(self, changed, affects):
+        """바뀐 파일과 에이전트가 적은 '영향 파트'로, 다시 봐야 할 파일을 고른다. 넉넉하게 고른다."""
+        outputs = self._outputs()
+        letters = set(re.findall(r"(?<![A-Za-z])([A-KY])(?![A-Za-z])", affects))
+        hit = {f for f in outputs if "/03_파트/" in f and f.rsplit("/", 1)[-1][:1] in letters}
+        if any("/03_파트/" in f or f.endswith("/02_조사보고서.md") for f in changed):    # 파트 · 조사가 바뀌면 통합본도
+            hit |= {f for f in outputs if f.endswith("/03_기획안.md")}
+        return sorted(hit - set(changed))
+
+    def warn(self, files, reason):
+        """파일 맨 위에 갱신 경고 줄을 달고 목록에 올린다. 본문은 고치지 않는다."""
+        line = "%s%s %s" % (WARN, datetime.date.today().isoformat(), reason.replace("\n", " "))
+        for f in files:
+            self.ws.write_file(f, line + "\n\n" + self.ws.read_file_full(f))
+            self.state.setdefault("warnings", []).append({"file": f, "line": line})
+        return line
+
+    def decide(self, item, content, by, note="", affects=()):
+        """담당자가 알려 온 결정을 00_결정기록에 남기고, 영향받는 파일에 ⚠ 를 단다. (라우팅표 '결정 변경')"""
+        number = self.record_decision(str(item)[:60].replace("|", "/"), str(content)[:300], by, note)
+        files = [f for f in self._outputs() if f in set(affects)]
+        self.warn(files, "결정 %s(%s) 이후 갱신 필요" % (number, str(item)[:40]))
+        self.save()
+        return number, files
+
     # ---- 사람이 하는 일 ----
 
     def record_decision(self, item, content, by, note=""):
@@ -356,4 +450,15 @@ class Pipeline:
             st = s["stages"].get(g["id"], {})
             for i in (st.get("blocked") or []) + [x for x in st.get("left") or [] if x not in (st.get("blocked") or [])]:
                 out.append("- [%s · %s · %s] %s %s" % (g["id"], i["severity"], i.get("by", ""), i.get("file", ""), i["problem"]))
+        out += ["", "## 5. 부분 요청", "| 번호 | 날짜 | 요청 | 요청한 사람 | 부른 에이전트 → 검증 | 상태 | 재작업 |", "|---|---|---|---|---|---|---|"]
+        for p in s.get("partials", []):
+            st = s["stages"].get(p["id"], {})
+            who = " → ".join(t["label"].rsplit(" (", 1)[0] for g in p["stage"]["work"] for t in g)
+            out.append("| %s | %s | %s | %s | %s → %s | %s | %d |" % (
+                p["id"], p["date"], p["request"].replace("|", "/").replace("\n", " ")[:120], p["by"], who,
+                ", ".join(v["label"] for v in p["stage"]["verify"][0]), p["status"], st.get("rework", 0)))
+            out += ["- [%s · %s · %s] %s %s" % (p["id"], i["severity"], i.get("by", ""), i.get("file", ""), i["problem"])
+                    for i in (st.get("blocked") or st.get("left") or [])]
+        out += ["", "## 6. ⚠ 갱신이 필요한 파일"]
+        out += ["- %s — %s" % (w["file"].split("/", 3)[-1], w["line"][len(WARN):]) for w in s.get("warnings", [])]
         return "\n".join(out) + "\n"

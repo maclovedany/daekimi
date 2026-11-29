@@ -96,7 +96,7 @@ class VersionIndex(Base):
             self.assertIn("A파트v5", f.read())          # 원본은 그대로다
 
     def test_builtin_definitions_are_loaded(self):
-        self.assertEqual(len(self.agents), 17)
+        self.assertEqual(len(self.agents), 18)
         self.assertNotIn("write_file", self.agents["answerer"]["tools"])
         self.assertIn("write_file", self.agents["writer"]["tools"])
 
