@@ -1,0 +1,18 @@
+# 대사투! 페스티벌 v07 서버 (데모_v06 서버 + 독립 실행 에이전트). 저장소 루트를 빌드 기준으로 쓴다.
+#   docker build -f 시스템_수정본/배포/Dockerfile.v07 -t daesatu-v07 .
+# 에이전트는 지침 파일을 디스크에서 직접 읽으므로 지침 폴더를 저장소와 같은 구조로 함께 넣는다.
+# .env · 작업공간은 넣지 않는다 (키는 서버 환경변수로, 산출물은 DB 사본으로).
+FROM python:3.12-slim
+RUN apt-get update && apt-get install -y --no-install-recommends chromium fonts-noto-cjk && rm -rf /var/lib/apt/lists/*
+ENV HOST=0.0.0.0 PYTHONUNBUFFERED=1
+WORKDIR /app
+RUN pip install --no-cache-dir "psycopg[binary]" psycopg_pool python-docx python-hwpx python-dotenv google-genai pyyaml pypdf numpy pillow
+COPY ["대사투!페스티벌 데모 시안/데모_v06/", "/app/대사투!페스티벌 데모 시안/데모_v06/"]
+COPY ["세부지침안/", "/app/세부지침안/"]
+COPY ["순환형축제에이전트/", "/app/순환형축제에이전트/"]
+COPY ["local 리서치/", "/app/local 리서치/"]
+COPY ["대사투/", "/app/대사투/"]
+COPY ["시스템_수정본/agent_core/", "/app/시스템_수정본/agent_core/"]
+COPY ["시스템_수정본/웹/", "/app/시스템_수정본/웹/"]
+COPY ["시스템_수정본/정의/", "/app/시스템_수정본/정의/"]
+CMD ["python3","-u","시스템_수정본/웹/server_v07.py"]

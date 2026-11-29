@@ -1,0 +1,5 @@
+.env
+__pycache__/
+작업공간/
+.env.local
+.DS_Store

@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>순환형 기획 진행</title>
+<style>
+:root{--bg:#f6f5f1;--card:#fff;--ink:#1d1c1a;--mute:#6b6862;--line:#e2dfd7;--accent:#0b6e4f;--warn:#b4530a;--bad:#a8261c;--soft:#eef4f0}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.6 "Pretendard","Apple SD Gothic Neo","Noto Sans KR",system-ui,sans-serif}
+main{max-width:1040px;margin:0 auto;padding:28px 16px 80px}
+h1{font-size:22px;margin:0 0 4px}h2{font-size:16px;margin:0 0 12px}
+p.sub{margin:0 0 20px;color:var(--mute)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px;margin-bottom:16px}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+input,textarea,button{font:inherit}
+input,textarea{border:1px solid var(--line);border-radius:8px;padding:8px 10px;background:#fff;color:var(--ink)}
+textarea{width:100%;min-height:72px;resize:vertical}
+button{border:1px solid var(--accent);background:var(--accent);color:#fff;border-radius:8px;padding:8px 14px;cursor:pointer}
+button.ghost{background:#fff;color:var(--accent)}button.warn{background:var(--warn);border-color:var(--warn)}
+button:disabled{opacity:.45;cursor:not-allowed}
+.state{display:inline-block;padding:2px 10px;border-radius:999px;font-size:13px;background:var(--soft);color:var(--accent)}
+.state.wait{background:#fdf1e3;color:var(--warn)}.state.block{background:#fbe9e7;color:var(--bad)}
+.tablewrap{overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-size:14px;min-width:640px}
+th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--mute);font-weight:600;font-size:13px}
+tr.now td{background:var(--soft)}
+td.num{font-variant-numeric:tabular-nums;white-space:nowrap}
+.gate{color:var(--warn);font-weight:600}
+ul{margin:0;padding-left:18px}li{margin-bottom:4px}
+.files button{background:none;border:0;color:var(--accent);padding:0;text-decoration:underline;text-align:left}
+pre{background:#faf9f6;border:1px solid var(--line);border-radius:8px;padding:12px;white-space:pre-wrap;word-break:break-word;max-height:520px;overflow:auto;font:13px/1.55 ui-monospace,Menlo,monospace;margin:10px 0 0}
+.note{color:var(--mute);font-size:13px}.err{color:var(--bad)}
+.sev-상{color:var(--bad);font-weight:600}.sev-중{color:var(--warn)}
+</style>
+</head>
+<body>
+<main>
+  <h1>순환형 기획 진행</h1>
+  <p class="sub">단계 순서와 게이트는 서버가 지킵니다. 승인하면 로그인한 이름으로 결정기록에 남습니다. <span id="who"></span></p>
+
+  <section class="card">
+    <div class="row">
+      <label>개최 연도 <input id="year" type="number" value="2027" min="2000" max="2100" style="width:100px"></label>
+      <button class="ghost" id="load">불러오기</button>
+      <span id="state"></span>
+    </div>
+    <div id="startbox" hidden>
+      <p class="note" style="margin:14px 0 6px">아직 시작하지 않은 연도입니다. 담당자 입력값을 한 줄에 하나씩 <b>이름=값</b>으로 적습니다. 모르는 값은 적지 않으면 "미입력"으로 남습니다.</p>
+      <textarea id="inputs" placeholder="주최=대구광역시&#10;예산=산정 요청"></textarea>
+      <div class="row" style="margin-top:8px"><button id="start">이 연도 시작</button></div>
+    </div>
+    <div id="actions" class="row" style="margin-top:14px" hidden>
+      <button id="advance">다음 게이트까지 진행</button>
+      <input id="note" placeholder="승인 · 결정 메모 (선택)" style="flex:1;min-width:200px">
+      <button id="approve">게이트 승인</button>
+      <button id="override" class="warn">남은 문제를 안고 진행</button>
+    </div>
+    <p id="msg" class="note" style="margin:10px 0 0"></p>
+  </section>
+
+  <section class="card" id="stagecard" hidden>
+    <h2>단계표</h2>
+    <div class="tablewrap"><table><thead><tr><th>단계</th><th>상태</th><th>재작업</th><th>남은 지적 (상/중/하)</th><th>승인</th></tr></thead><tbody id="stages"></tbody></table></div>
+  </section>
+
+  <section class="card" id="issuecard" hidden><h2>남은 지적</h2><ul id="issues"></ul></section>
+  <section class="card" id="qcard" hidden><h2>담당자에게 물을 것</h2><ul id="questions"></ul></section>
+  <section class="card" id="logcard" hidden><h2>진행 기록</h2><pre id="log" style="max-height:220px;margin:0"></pre></section>
+
+  <section class="card" id="filecard" hidden>
+    <h2>산출물</h2>
+    <ul class="files" id="files"></ul>
+    <pre id="file" hidden></pre>
+  </section>
+
+  <section class="card">
+    <h2>지침에 질문하기</h2>
+    <div class="row"><input id="q" placeholder="예: 플리마켓 수수료율은 얼마인가요?" style="flex:1;min-width:220px"><button id="ask">질문</button></div>
+    <pre id="answer" hidden></pre>
+  </section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+let csrf = "", timer = null;
+const STATE = {ready: ["진행할 수 있음", ""], waiting_approval: ["담당자 승인 대기", "wait"], blocked: ["재작업 상한 초과 · 결정 필요", "block"], done: ["모든 단계 끝", ""]};
+
+async function api(path, body) {
+  const res = await fetch(path, body === undefined ? {} : {method: "POST", headers: {"Content-Type": "application/json", "X-CSRF-Token": csrf}, body: JSON.stringify(body)});
+  const data = await res.json().catch(() => ({error: "응답을 읽지 못했습니다."}));
+  if (!res.ok) throw new Error(data.error || "요청에 실패했습니다.");
+  return data;
+}
+const year = () => Number($("year").value);
+const say = (text, bad) => { $("msg").textContent = text; $("msg").className = bad ? "note err" : "note"; };
+const el = (tag, text, cls) => { const e = document.createElement(tag); if (text !== undefined) e.textContent = text; if (cls) e.className = cls; return e; };
+
+function show(s) {
+  clearTimeout(timer);
+  $("startbox").hidden = s.started;
+  for (const id of ["actions", "stagecard"]) $(id).hidden = !s.started;
+  if (!s.started) { $("state").textContent = ""; for (const id of ["issuecard", "qcard", "logcard", "filecard"]) $(id).hidden = true; return; }
+  const [label, cls] = s.running ? ["진행 중…", ""] : STATE[s.status];
+  $("state").textContent = label; $("state").className = "state " + cls;
+  $("advance").disabled = s.running || s.status !== "ready";
+  $("approve").disabled = s.running || s.status !== "waiting_approval";
+  $("override").hidden = s.status !== "blocked"; $("override").disabled = s.running;
+  if (s.error) say("진행 중 오류: " + s.error + " — '다음 게이트까지 진행'을 다시 누르면 이어서 합니다.", true);
+
+  const body = $("stages"); body.replaceChildren();
+  const issues = $("issues"); issues.replaceChildren();
+  for (const g of s.stages) {
+    const tr = el("tr"); if (s.stage && s.stage.id === g.id) tr.className = "now";
+    const name = el("td", g.title); if (g.gate) name.append(" ", el("span", "게이트", "gate"));
+    const count = ["상", "중", "하"].map(v => g.issues.filter(i => i.severity === v).length).join(" / ");
+    tr.append(name, el("td", g.status), el("td", String(g.rework), "num"), el("td", count, "num"),
+      el("td", [g.approval, g.override && "상한 초과 진행 " + g.override].filter(Boolean).join(" · ") || (g.gate ? "" : "—")));
+    body.append(tr);
+    for (const i of g.issues) {
+      const li = el("li"); li.append(el("span", "[" + g.id + " · " + i.severity + "] ", "sev-" + i.severity), (i.file ? i.file + " — " : "") + i.problem + (i.by ? " (" + i.by + ")" : ""));
+      issues.append(li);
+    }
+  }
+  $("issuecard").hidden = !issues.children.length;
+  $("questions").replaceChildren(...s.questions.map(q => el("li", "[" + q.stage + " · " + q.agent + "] " + q.question)));
+  $("qcard").hidden = !s.questions.length;
+  $("log").textContent = s.log.join("\n"); $("logcard").hidden = !s.log.length; $("log").scrollTop = $("log").scrollHeight;
+  files();
+  if (s.running) timer = setTimeout(load, 5000);
+}
+
+let wasRunning = false;
+async function load() {
+  try { const s = await api("/api/pipeline?year=" + year()); wasRunning = !!s.running; show(s); }
+  catch (e) {   // 진행 중에 서버가 잠들었다 깨는 동안에는 잠시 뒤 다시 묻는다. 서버는 켜지면 끊긴 곳부터 이어서 한다
+    say(e.message + (wasRunning ? " — 서버가 다시 켜지는 중일 수 있습니다. 10초 뒤 다시 확인합니다." : ""), true);
+    if (wasRunning) { clearTimeout(timer); timer = setTimeout(load, 10000); }
+  }
+}
+async function act(path, extra) { say(""); try { const s = await api(path, {year: year(), ...extra}); wasRunning = !!s.running; show(s); } catch (e) { say(e.message, true); } }
+async function files() {
+  try {
+    const list = (await api("/api/pipeline/files?year=" + year())).files.filter(f => !f.includes("/실행기록/"));
+    $("filecard").hidden = !list.length;
+    $("files").replaceChildren(...list.map(f => { const li = el("li"), b = el("button", f.split("/").slice(3).join("/")); b.onclick = () => open(f); li.append(b); return li; }));
+  } catch (e) { /* 목록은 없어도 된다 */ }
+}
+async function open(path) {
+  try { const d = await api("/api/pipeline/file?year=" + year() + "&path=" + encodeURIComponent(path)); $("file").textContent = d.text; $("file").hidden = false; }
+  catch (e) { say(e.message, true); }
+}
+
+$("load").onclick = load;
+$("start").onclick = () => {
+  const inputs = {};
+  for (const line of $("inputs").value.split("\n")) { const i = line.indexOf("="); if (i > 0) inputs[line.slice(0, i).trim()] = line.slice(i + 1).trim(); }
+  act("/api/pipeline/start", {inputs});
+};
+$("advance").onclick = () => act("/api/pipeline/advance");
+$("approve").onclick = () => act("/api/pipeline/approve", {note: $("note").value});
+$("override").onclick = () => act("/api/pipeline/override", {note: $("note").value});
+$("ask").onclick = async () => {
+  $("answer").hidden = false; $("answer").textContent = "지침을 찾아보는 중…"; $("ask").disabled = true;
+  try { $("answer").textContent = (await api("/api/ask", {question: $("q").value})).answer; }
+  catch (e) { $("answer").textContent = e.message; }
+  $("ask").disabled = false;
+};
+
+(async () => {
+  try {
+    const me = await api("/api/me"); csrf = me.csrf;
+    if (!me.user) { say("로그인이 필요합니다. /index_v06.html 에서 로그인한 뒤 다시 열어 주세요.", true); return; }
+    $("who").textContent = "로그인: " + me.user.name;
+    load();
+  } catch (e) { say(e.message, true); }
+})();
+</script>
+<script src="/model_toggle_v07.js"></script>
+</body>
+</html>
