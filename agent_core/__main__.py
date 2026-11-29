@@ -59,6 +59,9 @@ def main(argv=None):
         return 0 if report["passed"] == report["total"] else 1
 
     p = Pipeline(a.args[0], model, ws, agents, facts, log=log)
+    if not p.state and a.command != "start":
+        print("아직 시작하지 않은 연도입니다. 먼저: python3 -m agent_core start %s" % a.args[0])
+        return 2
     try:
         if a.command == "start":
             p.start(pairs(a.args[1:]))
